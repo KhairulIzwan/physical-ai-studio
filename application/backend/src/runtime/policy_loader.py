@@ -152,7 +152,10 @@ class PolicyLoader:
                 backend=command.inference_device.backend.value,
                 device=command.inference_device.device,
                 execution_mode=execution_mode,
-            )
+                request_threshold=get_settings().policy_request_threshold,
+            ),
+            lookahead_offset=get_settings().policy_lookahead_offset,
+            ensemble_decay=get_settings().policy_ensemble_decay,
         )
         if not isinstance(source, PolicySource):
             raise TypeError(f"Expected PolicySource, got {type(source).__name__}")

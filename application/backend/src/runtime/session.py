@@ -16,6 +16,7 @@ from internal_datasets.lerobot.lerobot_dataset import InternalLeRobotDataset
 from robots.shared_robot_errors import translate_robot_error
 from runtime.action_source import StudioActionSource
 from runtime.callbacks.inference_metrics import InferenceMetricsCallback
+from runtime.callbacks.perception_metrics import PerceptionMetricsCallback
 from runtime.callbacks.recording import RecordingCallback, RecordingState
 from runtime.callbacks.stream import StreamCallback
 from runtime.command_thread import CommandWorker
@@ -30,6 +31,7 @@ from runtime.contract import (
 )
 from runtime.control_loop_100hz import ActuatorLoop100Hz
 from runtime.dataset_features import build_lerobot_dataset_features
+from runtime.rt_tuning import apply_camera_worker_tuning, apply_control_thread_tuning, runtime_tuning_enabled
 from settings import get_settings
 
 if TYPE_CHECKING:
@@ -85,6 +87,7 @@ class RuntimeSession:
         self._recording = RecordingState()
         self._recording_callback: RecordingCallback | None = None
         self._inference_metrics_callback = InferenceMetricsCallback()
+        self._perception_metrics_callback = PerceptionMetricsCallback()
         self._command_worker = CommandWorker()
         self._runtime: RobotRuntime | None = None
         self._disconnect_requested = False
@@ -143,7 +146,12 @@ class RuntimeSession:
             action_source=self._action_source,
             cameras=self._cameras,
             fps=float(self._document["init_args"]["fps"]),
-            callbacks=[self._stream_callback, self._recording_callback, self._inference_metrics_callback],
+            callbacks=[
+                self._stream_callback,
+                self._recording_callback,
+                self._inference_metrics_callback,
+                self._perception_metrics_callback,
+            ],
         )
         if self._disconnect_requested:
             self._runtime.stop()
@@ -188,7 +196,12 @@ class RuntimeSession:
         try:
             if self._disconnect_requested or stop_signal.is_set():
                 return
+            tuned = runtime_tuning_enabled()
+            if tuned:
+                apply_control_thread_tuning()
             self._preconnect_devices()
+            if tuned:
+                apply_camera_worker_tuning()
             if self._disconnect_requested or stop_signal.is_set():
                 return
             # Do not use ``with runtime``: the session alone owns device teardown.

@@ -369,6 +369,54 @@ def test_set_follower_source_policy_is_allowed_when_loaded() -> None:
     np.testing.assert_array_equal(action, [9.0, 9.0])
 
 
+def test_hold_mode_does_not_run_policy_inference() -> None:
+    source, _, _ = _source()
+    policy = _FakePolicy(action=[9.0, 9.0])
+    policy.update = MagicMock(wraps=policy.update)  # type: ignore[method-assign]
+    source._set_policy(policy, generation=1)  # type: ignore[arg-type]
+
+    action = source.update(_observation([1.0, 2.0]), {}, 0)
+
+    policy.update.assert_not_called()
+    np.testing.assert_array_equal(action, [1.0, 2.0])
+
+
+def test_adaptive_threshold_commits_long_at_rest_and_replans_fast_when_moving() -> None:
+    from types import SimpleNamespace
+
+    source, _, _ = _source()
+    source._rest_fraction = 0.5
+    source._fast_fraction = 0.95
+    policy = SimpleNamespace(_execution=SimpleNamespace(chunk_size=100, _threshold_count=95))
+    present = np.zeros(2, dtype=np.float32)
+
+    for _ in range(30):
+        source._adapt_request_threshold(policy, present, np.array([1.0, 0.0]))  # type: ignore[arg-type]
+    assert policy._execution._threshold_count == 50
+
+    source._adapt_request_threshold(policy, present, np.array([6.0, 0.0]))  # type: ignore[arg-type]
+    assert policy._execution._threshold_count == 50
+
+
+    source._adapt_request_threshold(policy, present, np.array([20.0, 0.0]))  # type: ignore[arg-type]
+    assert policy._execution._threshold_count == 95
+
+
+def test_adaptive_threshold_reaches_rest_despite_a_steady_offset_and_spikes() -> None:
+    from types import SimpleNamespace
+
+    source, _, _ = _source()
+    source._rest_fraction = 0.5
+    source._fast_fraction = 0.95
+    policy = SimpleNamespace(_execution=SimpleNamespace(chunk_size=100, _threshold_count=95))
+    present = np.zeros(2, dtype=np.float32)
+
+    for i in range(200):
+        offset = 3.4 if i % 10 else 6.5
+        source._adapt_request_threshold(policy, present, np.array([offset, 0.0]))  # type: ignore[arg-type]
+    assert policy._execution._threshold_count == 50
+
+
 def test_a_policy_that_failed_inference_is_not_reused() -> None:
     """A failed policy must stop matching, or re-entry skips back onto it.
 

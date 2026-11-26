@@ -32,7 +32,9 @@ real-time guarantee without a PREEMPT_RT kernel and SCHED_FIFO scheduling
 from __future__ import annotations
 
 import csv
+import ctypes
 import os
+import struct
 import threading
 import time
 from pathlib import Path
@@ -47,6 +49,10 @@ if TYPE_CHECKING:
 # Raw per-tick telemetry is dumped here on disconnect for offline analysis
 # (histograms/timeseries plots), since the in-memory samples are otherwise
 # lost once the session ends.
+_PR_SET_TIMERSLACK = 29
+_MCL_CURRENT, _MCL_FUTURE = 1, 2
+_TUNED_RT_PRIORITY = 80
+_TUNED_CPU = int(os.environ.get("ACTUATOR_LOOP_CPU", "2"))
 _RAW_METRICS_DIR = Path.home() / ".local" / "share" / "physicalai" / "actuator_loop_metrics"
 
 
@@ -86,6 +92,11 @@ class ActuatorLoop100Hz:
         # Telemetry, cleared on start().
         self._tick_timestamps: list[float] = []
         self._bus_durations_s: list[float] = []
+        # Closed-loop tracking telemetry: commanded (interpolated) setpoint vs.
+        # achieved joint position, sampled on the same tick immediately after
+        # the bus write. Cleared on start(), alongside the timing telemetry above.
+        self._commanded_log: list[np.ndarray] = []
+        self._achieved_log: list[np.ndarray] = []
 
     # -- Robot protocol: pass-through members -----------------------------
 
@@ -143,6 +154,8 @@ class ActuatorLoop100Hz:
             return
         self._tick_timestamps = []
         self._bus_durations_s = []
+        self._commanded_log = []
+        self._achieved_log = []
         self._running = True
         self._thread = threading.Thread(target=self._run_loop, name="ActuatorLoop100Hz", daemon=True)
         self._thread.start()
@@ -166,11 +179,22 @@ class ActuatorLoop100Hz:
 
     def _run_loop(self) -> None:
         """Deterministic-cadence loop: coarse sleep followed by a short busy-wait."""
-        self._try_enable_realtime_priority()
+        # On by default; set ACTUATOR_LOOP_TUNED=0 to revert to the original pacing.
+        tuned = os.environ.get("ACTUATOR_LOOP_TUNED", "1") != "0"
+        dma_fd = self._apply_tuning() if tuned else None
+        if not tuned:
+            self._try_enable_realtime_priority()
+        # Tuned: sleep only while >3.0 ms remain and spin the last 2.5 ms.
+        sleep_threshold, spin_margin = (0.0030, 0.0025) if tuned else (0.0015, 0.0012)
         next_tick = time.perf_counter()
         while self._running:
             tick_start = time.perf_counter()
             self._tick_timestamps.append(tick_start)
+            # Always append exactly one commanded/achieved entry per tick (even if
+            # None) so these logs stay index-aligned with self._tick_timestamps --
+            # some ticks have no setpoint yet (before the first waypoint arrives).
+            commanded: np.ndarray | None = None
+            achieved: np.ndarray | None = None
 
             setpoint = self._compute_interpolated_setpoint(tick_start)
             if setpoint is not None:
@@ -178,16 +202,68 @@ class ActuatorLoop100Hz:
                 try:
                     with self._bus_lock:
                         self._robot.send_action(setpoint, goal_time=self.target_period_s)
+                        # Read back achieved position immediately after the write, still
+                        # under the same lock, so the two samples are as close in time as
+                        # possible -- this is the closed-loop tracking signal (commanded
+                        # vs. achieved), not just write-cadence timing.
+                        try:
+                            achieved = self._robot.get_observation().joint_positions
+                        except Exception:  # noqa: BLE001 - readback is best-effort, must not break pacing
+                            achieved = None
                 except Exception:  # keep the actuator thread alive; log and continue
                     logger.exception("ActuatorLoop100Hz: send_action failed")
+                else:
+                    commanded = np.array(setpoint, dtype=np.float32, copy=True)
                 self._bus_durations_s.append(time.perf_counter() - comm_start)
 
+            self._commanded_log.append(commanded)
+            self._achieved_log.append(np.array(achieved, dtype=np.float32, copy=True) if achieved is not None else None)
+
             next_tick += self.target_period_s
-            remaining = next_tick - time.perf_counter()
-            if remaining > 0.0015:
-                time.sleep(remaining - 0.0012)
+            now = time.perf_counter()
+            if tuned and now - next_tick > self.target_period_s:
+                # Catch-up cap: after a stall, resynchronize instead of bursting ticks.
+                next_tick = now + self.target_period_s
+            remaining = next_tick - now
+            if remaining > sleep_threshold:
+                time.sleep(remaining - spin_margin)
             while time.perf_counter() < next_tick:
                 pass
+        if dma_fd is not None:
+            os.close(dma_fd)
+
+    @staticmethod
+    def _apply_tuning() -> int | None:
+        """Apply real-time tuning to the calling thread; each step logs a warning on failure.
+
+        Returns the held ``/dev/cpu_dma_latency`` fd (closing it releases the C-state limit).
+        """
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.mlockall(_MCL_CURRENT | _MCL_FUTURE) != 0:
+            logger.warning("ActuatorLoop100Hz: mlockall failed (errno {})", ctypes.get_errno())
+        try:
+            os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(_TUNED_RT_PRIORITY))
+        except OSError as e:
+            logger.warning("ActuatorLoop100Hz: SCHED_FIFO {} failed: {}", _TUNED_RT_PRIORITY, e)
+        try:
+            os.sched_setaffinity(0, {_TUNED_CPU})
+        except OSError as e:
+            logger.warning("ActuatorLoop100Hz: pin to CPU {} failed: {}", _TUNED_CPU, e)
+        if libc.prctl(_PR_SET_TIMERSLACK, 1, 0, 0, 0) != 0:
+            logger.warning("ActuatorLoop100Hz: PR_SET_TIMERSLACK failed")
+        fd = None
+        try:
+            fd = os.open("/dev/cpu_dma_latency", os.O_WRONLY)
+            os.write(fd, struct.pack("i", 0))
+        except OSError as e:
+            logger.warning("ActuatorLoop100Hz: cpu_dma_latency unavailable: {}", e)
+        logger.info(
+            "ActuatorLoop100Hz tuned: policy={} prio={} cpus={}",
+            os.sched_getscheduler(0),
+            os.sched_getparam(0).sched_priority,
+            sorted(os.sched_getaffinity(0)),
+        )
+        return fd
 
     @staticmethod
     def _try_enable_realtime_priority() -> None:
@@ -227,6 +303,9 @@ class ActuatorLoop100Hz:
 
         Complements the summary log line -- one row per tick, so achieved
         timeseries/histograms can be reconstructed after the session ends.
+        Also includes, per joint, the commanded (interpolated) setpoint and
+        the achieved position read back on the same tick -- the closed-loop
+        tracking signal -- when available.
         """
         ts = np.array(self._tick_timestamps)
         if len(ts) < 2:
@@ -235,17 +314,30 @@ class ActuatorLoop100Hz:
         jitter_ms = np.abs(periods_ms - (self.target_period_s * 1000.0))
         bus_ms = np.array(self._bus_durations_s) * 1000.0
 
+        joint_names = list(self.joint_names)
+        cmd_cols = [f"cmd_{name}" for name in joint_names]
+        obs_cols = [f"obs_{name}" for name in joint_names]
+
         try:
             _RAW_METRICS_DIR.mkdir(parents=True, exist_ok=True)
             filename = f"actuator_loop_{time.strftime('%Y-%m-%d_%H-%M-%S')}.csv"
             path = _RAW_METRICS_DIR / filename
             with path.open("w", newline="") as f:
                 writer = csv.writer(f)
-                writer.writerow(["tick_index", "t_since_start_s", "period_ms", "jitter_ms", "bus_comm_ms"])
+                writer.writerow(
+                    ["tick_index", "t_since_start_s", "period_ms", "jitter_ms", "bus_comm_ms", *cmd_cols, *obs_cols]
+                )
                 t0 = ts[0]
                 for i, period in enumerate(periods_ms):
                     bus = float(bus_ms[i]) if i < len(bus_ms) else ""
-                    writer.writerow([i, ts[i + 1] - t0, period, jitter_ms[i], bus])
+                    # Row i reports the tick ending at ts[i+1] (matching the existing
+                    # period_ms convention below), so commanded/achieved must be read
+                    # from index i+1 of the per-tick-aligned logs above.
+                    cmd = self._commanded_log[i + 1] if i + 1 < len(self._commanded_log) else None
+                    obs = self._achieved_log[i + 1] if i + 1 < len(self._achieved_log) else None
+                    cmd_vals = list(cmd) if cmd is not None else [""] * len(joint_names)
+                    obs_vals = list(obs) if obs is not None else [""] * len(joint_names)
+                    writer.writerow([i, ts[i + 1] - t0, period, jitter_ms[i], bus, *cmd_vals, *obs_vals])
             logger.info("ActuatorLoop100Hz: raw per-tick metrics written to {}", path)
         except OSError:
             logger.exception("ActuatorLoop100Hz: failed to write raw metrics CSV")

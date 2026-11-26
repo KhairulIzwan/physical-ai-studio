@@ -253,6 +253,60 @@ class Settings(BaseSettings):
             "tick. Experimental."
         ),
     )
+    policy_request_threshold: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        alias="POLICY_REQUEST_THRESHOLD",
+        description=(
+            "Fraction of the action chunk that must REMAIN in the queue to trigger "
+            "re-inference. 0.5 re-infers after half the chunk is consumed; 0.98 on a "
+            "100-step chunk re-infers after ~2 actions (~10 Hz decisions)."
+        ),
+    )
+    policy_lookahead_offset: int = Field(
+        default=0,
+        ge=0,
+        alias="POLICY_LOOKAHEAD_OFFSET",
+        description=(
+            "Drop this many leading steps of every action chunk before queueing "
+            "(lookahead). The chunk size stays unchanged, so pair k=3 with "
+            "POLICY_REQUEST_THRESHOLD=0.95."
+        ),
+    )
+    policy_ensemble_decay: float | None = Field(
+        default=None,
+        ge=0.0,
+        alias="POLICY_ENSEMBLE_DECAY",
+        description=(
+            "Enable ACT-style exponential temporal ensembling of overlapping action chunks "
+            "with weights exp(-decay * i), oldest chunk first. Unset keeps the replace/lerp queue."
+        ),
+    )
+    policy_adaptive_rest_threshold: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        alias="POLICY_ADAPTIVE_REST_THRESHOLD",
+        description=(
+            "Adaptive re-inference. While the arm is at rest (policy target within "
+            "POLICY_ADAPTIVE_REST_DELTA of the present pose for ~1 s) use this long-commit "
+            "threshold (e.g. 0.5) so the chunk can run past its idle start; while moving use "
+            "POLICY_REQUEST_THRESHOLD. Unset disables."
+        ),
+    )
+    policy_adaptive_rest_delta: float = Field(
+        default=5.0,
+        ge=0.0,
+        alias="POLICY_ADAPTIVE_REST_DELTA",
+        description="Smoothed max |target - present| (joint units) below which the arm counts as at rest.",
+    )
+    policy_adaptive_move_delta: float = Field(
+        default=10.0,
+        ge=0.0,
+        alias="POLICY_ADAPTIVE_MOVE_DELTA",
+        description="Max |target - present| at or above which a resting arm counts as moving (adaptive threshold).",
+    )
     environment: Literal["dev", "prod"] = "dev"
     storage_dir: Path = Field(default_factory=get_default_storage_dir, alias="STORAGE_DIR")
     static_files_dir: str | None = Field(default=None, alias="STATIC_FILES_DIR")

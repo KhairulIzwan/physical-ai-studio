@@ -291,6 +291,40 @@ def test_policy_source_from_fragment_builds_matching_execution(monkeypatch: pyte
     assert isinstance(async_source._execution, AsyncExecution)
 
 
+def test_policy_source_lookahead_drops_leading_chunk_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+
+    from .fakes import FakeInferenceModel
+
+    monkeypatch.setattr("physicalai.inference.InferenceModel", FakeInferenceModel)
+    source = policy_source_from_fragment(
+        policy_source_fragment(export_dir="./exports/torch", backend="torch", device="cpu"),
+        lookahead_offset=3,
+    )
+    source._action_queue.push_chunk(np.arange(10, dtype=float).reshape(10, 1))
+    assert source._action_queue.remaining == 7
+    assert source._action_queue.pop()[0] == 3
+
+
+def test_ensemble_queue_blends_overlapping_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+
+    from .fakes import FakeInferenceModel
+
+    monkeypatch.setattr("physicalai.inference.InferenceModel", FakeInferenceModel)
+    source = policy_source_from_fragment(
+        policy_source_fragment(export_dir="./exports/torch", backend="torch", device="cpu"),
+        ensemble_decay=0.0,
+    )
+    queue = source._action_queue
+    queue.push_chunk(np.zeros((6, 1)))
+    assert queue.pop()[0] == 0
+    queue.push_chunk(np.full((6, 1), 2.0))
+    assert queue.pop()[0] == 1.0
+    assert queue.remaining == 5
+    assert queue.below_threshold(6)
+
+
 async def test_inference_export_document_uses_the_policy_fragment(mocker: Any) -> None:
     _stub_device_paths(mocker)
     fragment = policy_source_fragment(export_dir="./exports/torch", backend="torch", device="cpu", task="pick")

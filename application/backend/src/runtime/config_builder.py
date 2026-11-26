@@ -72,6 +72,7 @@ def policy_source_fragment(
     device: str,
     task: str | None = None,
     execution_mode: Literal["sync", "async"] = "sync",
+    request_threshold: float = POLICY_REQUEST_THRESHOLD,
 ) -> dict[str, Any]:
     """Return the PolicySource recipe both the session and the export instantiate.
 
@@ -94,7 +95,7 @@ def policy_source_fragment(
         ).to_dict(),
         "execution": Config(
             execution_class_path,
-            {"request_threshold": POLICY_REQUEST_THRESHOLD},
+            {"request_threshold": request_threshold},
         ).to_dict(),
         "action_queue": Config(
             "physicalai.runtime.ChunkedActionQueue",
@@ -106,7 +107,9 @@ def policy_source_fragment(
     return Config("physicalai.runtime.PolicySource", init_args).to_dict()
 
 
-def policy_source_from_fragment(fragment: dict[str, Any]) -> PolicySource:
+def policy_source_from_fragment(
+    fragment: dict[str, Any], *, lookahead_offset: int = 0, ensemble_decay: float | None = None
+) -> PolicySource:
     """Build the live PolicySource from ``policy_source_fragment``.
 
     ``instantiate()`` cannot construct ``InferenceModel`` through this path
@@ -123,6 +126,16 @@ def policy_source_from_fragment(fragment: dict[str, Any]) -> PolicySource:
         SyncExecution,
     )
 
+    from runtime.ensemble_queue import EnsembleActionQueue
+
+    base_queue = ChunkedActionQueue if ensemble_decay is None else EnsembleActionQueue
+
+    class _LookaheadQueue(base_queue):  # type: ignore[valid-type,misc]
+        def push_chunk(self, chunk: Any, offset: int = 0) -> None:  # noqa: ANN401
+            super().push_chunk(chunk, offset=offset + lookahead_offset)
+
+    queue_kwargs: dict[str, Any] = {} if ensemble_decay is None else {"decay": ensemble_decay}
+
     args = fragment["init_args"]
     model_args = args["model"]["init_args"]
     exec_fragment = args["execution"]
@@ -138,7 +151,7 @@ def policy_source_from_fragment(fragment: dict[str, Any]) -> PolicySource:
             device=model_args["device"],
         ),
         execution=execution,
-        action_queue=ChunkedActionQueue(smoother=LerpSmoother()),
+        action_queue=(_LookaheadQueue if lookahead_offset else base_queue)(smoother=LerpSmoother(), **queue_kwargs),
         task=args.get("task"),
     )
 

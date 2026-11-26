@@ -1,0 +1,116 @@
+# Pi05 fine-tune on the local "Multi-colored Pick and Place" dataset
+# (SO-101 Follower arm, 54 episodes / 22,990 frames, 1 camera: observation.images.fixed)
+#
+# Run:
+#   physicalai fit --config configs/physicalai/pi05/so101/multicolor.yaml
+#
+# Handy overrides if you hit OOM on the iGPU:
+#   --data.train_batch_size 8
+#   --trainer.accumulate_grad_batches 2
+
+model:
+  class_path: physicalai.policies.Pi05
+  init_args:
+    pretrained_name_or_path: lerobot/pi05_base
+
+    # Model architecture (standard max Pi0.5 recipe)
+    paligemma_variant: gemma_2b
+    action_expert_variant: gemma_300m
+    dtype: bfloat16
+
+    # Input / output structure
+    n_obs_steps: 1
+    chunk_size: 50
+    n_action_steps: 50
+    max_state_dim: 32
+    max_action_dim: 32
+
+    image_resolution:
+      - 224
+      - 224
+
+    num_inference_steps: 10
+
+    freeze_vision_encoder: false
+    train_expert_only: false
+
+    # Memory / throughput. compile_model disabled: on this iGPU (XPU),
+    # torch.compile was observed to gradually leak/accumulate device memory
+    # over ~180+ steps (likely from recompilation churn with augment_images
+    # on), eventually crashing with UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY.
+    # Re-enable only after confirming this is fixed upstream.
+    gradient_checkpointing: true
+    compile_model: false
+
+    # LoRA fine-tuning: freezes the base model, trains only small low-rank
+    # adapters. Chosen over full fine-tune for the first run since the iGPU
+    # shares system RAM (UMA) with no swap fallback for GPU OOM — full
+    # fine-tune's optimizer states (~36GB for weights+grads+AdamW) leave too
+    # little headroom. Revisit full fine-tune (lora_enabled: false) with a
+    # smaller batch_size once this run is validated.
+    lora_enabled: true
+    lora_rank: 32
+    lora_alpha: null # defaults to lora_rank (scaling = 1.0)
+    lora_dropout: 0.05
+
+    # LoRA allows ~10x higher LR than full fine-tuning.
+    optimizer_lr: 2.5e-4
+    optimizer_weight_decay: 0.01
+    optimizer_grad_clip_norm: 1.0
+
+    scheduler_warmup_steps: 100
+    scheduler_decay_lr: 2.5e-5
+
+data:
+  class_path: physicalai.data.lerobot.LeRobotDataModule
+  init_args:
+    root: /home/user/.local/share/physicalai/datasets/92d5ccc2-5e7d-4c11-a24b-1cf36c2c5ce1
+    train_batch_size: 16 # lower to 8 if you hit OOM
+    data_format: "physicalai"
+    val_split: 0.1
+    val_split_seed: 42
+    val_batch_size: 16
+    # Color-robustness augmentation — useful since this dataset covers
+    # multiple object colors.
+    image_transforms:
+      class_path: physicalai.transforms.RandomChoice
+      init_args:
+        n_subset: 3
+        random_order: false
+        transforms:
+          - class_path: torchvision.transforms.v2.ColorJitter
+            init_args:
+              brightness: [0.8, 1.2]
+          - class_path: torchvision.transforms.v2.ColorJitter
+            init_args:
+              contrast: [0.8, 1.2]
+          - class_path: torchvision.transforms.v2.ColorJitter
+            init_args:
+              saturation: [0.5, 1.5]
+          - class_path: torchvision.transforms.v2.ColorJitter
+            init_args:
+              hue: [-0.05, 0.05]
+          - class_path: physicalai.transforms.RandomSharpness
+            init_args:
+              sharpness: [0.5, 1.5]
+          - class_path: torchvision.transforms.v2.RandomAffine
+            init_args:
+              degrees: [-5.0, 5.0]
+              translate: [0.05, 0.05]
+
+trainer:
+  max_epochs: 10
+  accelerator: gpu # maps to XPU with our ZE_ENABLE_ALT_DRIVERS fix active
+  devices: 1
+  precision: bf16-mixed
+  log_every_n_steps: 25
+  check_val_every_n_epoch: 1
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        monitor: val/loss
+        mode: min
+        save_top_k: 2
+        filename: "epoch{epoch:03d}"
+        auto_insert_metric_name: false
+        dirpath: ./experiments/pi05-multicolor-pick-and-place

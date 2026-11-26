@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import csv
+import os
 import threading
 import time
-from typing import TYPE_CHECKING
+from datetime import datetime
+from pathlib import Path
+from typing import IO, TYPE_CHECKING
 
 import numpy as np
 from loguru import logger
@@ -19,10 +23,10 @@ from runtime.contract import (
     StopTaskCommand,
 )
 from runtime.policy_loader import PolicyLoader, model_identity
+from settings import get_settings
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-    from pathlib import Path
 
     from physicalai.capture.frame import Frame
     from physicalai.robot.interface import Robot, RobotObservation
@@ -31,6 +35,9 @@ if TYPE_CHECKING:
     from runtime.callbacks.recording import RecordingState
     from runtime.contract import CommandMailbox, EventSink, FollowerSource
     from runtime.policy_loader import ModelIdentity, ObservationSnapshot
+
+_REST_TICKS = 30
+_DELTA_EMA_ALPHA = 0.05
 
 
 class StudioActionSource:
@@ -79,6 +86,20 @@ class StudioActionSource:
             models_dir=models_dir,
         )
         self._recording: RecordingState | None = None
+        # Only run policy inference while the follower follows the policy; set
+        # GATE_POLICY_ON_FOLLOWER_MODE=0 to restore the old always-infer behaviour.
+        self._gate_policy_on_mode = os.getenv("GATE_POLICY_ON_FOLLOWER_MODE", "1") == "1"
+        settings = get_settings()
+        self._rest_fraction = settings.policy_adaptive_rest_threshold
+        self._fast_fraction = settings.policy_request_threshold
+        self._rest_delta = settings.policy_adaptive_rest_delta
+        self._move_delta = settings.policy_adaptive_move_delta
+        self._rest_ticks = 0
+        self._delta_ema = 0.0
+        self._at_rest = False
+        self._diag_file: IO[str] | None = None
+        self._diag_writer = None
+        self._last_mode_logged: str | None = None
 
     @property
     def follower_source(self) -> FollowerSource:
@@ -109,6 +130,89 @@ class StudioActionSource:
             self._leader.connect()
         if self._leader is not None and self._leader.joint_names != self._follower.joint_names:
             raise ValueError("Leader and follower joint names must match for teleoperation")
+        if os.getenv("DEBUG", "0") == "1" and self._diag_file is None:
+            self._open_diag_csv()
+
+    def _open_diag_csv(self) -> None:
+        default_dir = Path.home() / ".local" / "share" / "physicalai" / "decision_loop_metrics"
+        log_dir = Path(os.getenv("DECISION_LOOP_LOG_DIR", str(default_dir)))
+        log_dir.mkdir(parents=True, exist_ok=True)
+        path = log_dir / f"action_delta_diag_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.csv"
+        self._diag_file = path.open("w", newline="", encoding="utf-8")
+        self._diag_writer = csv.writer(self._diag_file)
+        joints = range(6)
+        self._diag_writer.writerow(
+            [
+                "wall_time_s",
+                "step",
+                "follower_source",
+                "model_loaded",
+                "arming",
+                "policy_action_valid",
+                "max_abs_delta",
+                "mean_abs_delta",
+                "l2_delta",
+                *(f"present_j{i}" for i in joints),
+                *(f"target_j{i}" for i in joints),
+                "cam_sig",
+            ]
+        )
+        self._diag_file.flush()
+        logger.info("Opened action delta diagnostic log at {}", path)
+
+    def _close_diag_csv(self) -> None:
+        if self._diag_file is not None:
+            self._diag_file.close()
+        self._diag_file = None
+        self._diag_writer = None
+
+    @staticmethod
+    def _camera_signature(camera_frames: Mapping[str, Frame] | None) -> str:
+        """Per-camera ``name:sequence:mean`` so frozen or stale feeds show up in the CSV."""
+        if not camera_frames:
+            return ""
+        parts = []
+        for name, frame in camera_frames.items():
+            data = np.asarray(frame.data)
+            parts.append(f"{name}:{frame.sequence}:{float(data[::16, ::16].mean()):.2f}")
+        return "|".join(parts)
+
+    def _log_diag(
+        self,
+        step: int,
+        present: np.ndarray,
+        policy_action: np.ndarray | None,
+        camera_frames: Mapping[str, Frame] | None = None,
+    ) -> None:
+        if self._diag_writer is None or self._diag_file is None:
+            return
+        if policy_action is None and step % 30 != 0:
+            return
+        padded_present = (present.flatten().tolist() + [None] * 6)[:6]
+        if policy_action is not None:
+            target = np.asarray(policy_action, dtype=np.float32)
+            delta = np.abs(target - present)
+            stats = [float(delta.max()), float(delta.mean()), float(np.linalg.norm(target - present))]
+            padded_target = (target.flatten().tolist() + [None] * 6)[:6]
+        else:
+            stats = [0.0, 0.0, 0.0]
+            padded_target = [None] * 6
+        self._diag_writer.writerow(
+            [
+                f"{time.time():.6f}",
+                step,
+                self._follower_source,
+                self._model_loaded,
+                self._arming,
+                policy_action is not None,
+                *(f"{s:.6f}" for s in stats),
+                *padded_present,
+                *padded_target,
+                self._camera_signature(camera_frames),
+            ]
+        )
+        if step % 30 == 0:
+            self._diag_file.flush()
 
     def update(
         self,
@@ -125,7 +229,27 @@ class StudioActionSource:
             self._hold_target = np.array(robot_state.joint_positions, dtype=np.float32, copy=True)
 
         leader_action = self._read_leader(robot_state) if self._leader_reads_enabled else self._last_leader_action
-        policy_action = self._policy_action(robot_state, camera_frames, step)
+        if self._follower_source != self._last_mode_logged:
+            logger.info(
+                "[StudioActionSource] step={} follower_source={} (model_loaded={}, arming={})",
+                step,
+                self._follower_source,
+                self._model_loaded,
+                self._arming,
+            )
+            self._last_mode_logged = self._follower_source
+
+        if not self._gate_policy_on_mode or self._follower_source == "policy":
+            policy_action = self._policy_action(robot_state, camera_frames, step)
+            if self._policy is not None:
+                self._adapt_request_threshold(
+                    self._policy, np.asarray(robot_state.joint_positions, dtype=np.float32), policy_action
+                )
+        else:
+            policy_action = None
+        self._log_diag(
+            step, np.asarray(robot_state.joint_positions, dtype=np.float32), policy_action, camera_frames
+        )
 
         if self._follower_source == "teleop" and leader_action is not None:
             return leader_action
@@ -135,6 +259,8 @@ class StudioActionSource:
 
     def disconnect(self) -> None:
         """Clear per-run state without stopping a loaded policy's execution worker."""
+        self._close_diag_csv()
+        self._last_mode_logged = None
         self._bus = None
         self._session_id = None
         self._hold_target = None
@@ -148,6 +274,7 @@ class StudioActionSource:
 
     def shutdown_policy(self) -> None:
         """Stop in-flight loads and the policy execution worker. Session teardown only."""
+        self._close_diag_csv()
         self._loader.shutdown()
         with self._policy_lock:
             self._cancel_arming_locked()
@@ -183,6 +310,33 @@ class StudioActionSource:
         if self._last_robot_state is None:
             return None
         return self._last_robot_state, self._last_camera_frames
+
+    def _adapt_request_threshold(self, policy: PolicySource, present: np.ndarray, action: np.ndarray | None) -> None:
+        """Commit to long chunks while at rest, re-plan fast while moving.
+
+        ACT idles for ~50 steps from rest, so fast re-planning from a stationary arm never
+        leaves rest. Rest needs ~1 s of a small smoothed delta; leaving rest needs a large delta, so
+        wrist wobble at rest does not trigger fast re-planning.
+        """
+        if self._rest_fraction is None or action is None:
+            return
+        execution = getattr(policy, "_execution", None)
+        chunk_size = getattr(execution, "chunk_size", 0)
+        if not chunk_size:
+            return
+        delta = float(np.abs(np.asarray(action, dtype=np.float32) - present).max())
+        self._delta_ema += _DELTA_EMA_ALPHA * (delta - self._delta_ema)
+        if self._at_rest:
+            at_rest = delta < self._move_delta
+            self._rest_ticks = _REST_TICKS if at_rest else 0
+        else:
+            self._rest_ticks = self._rest_ticks + 1 if self._delta_ema < self._rest_delta else 0
+            at_rest = self._rest_ticks >= _REST_TICKS
+        if at_rest != self._at_rest:
+            self._at_rest = at_rest
+            logger.info("[StudioActionSource] adaptive threshold: {}", "rest (long commit)" if at_rest else "moving (fast)")
+        fraction = self._rest_fraction if at_rest else self._fast_fraction
+        execution._threshold_count = max(1, int(chunk_size * fraction))  # noqa: SLF001
 
     def _policy_action(
         self,
