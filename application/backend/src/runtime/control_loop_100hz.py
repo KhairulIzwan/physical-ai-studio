@@ -245,10 +245,12 @@ class ActuatorLoop100Hz:
             os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(_TUNED_RT_PRIORITY))
         except OSError as e:
             logger.warning("ActuatorLoop100Hz: SCHED_FIFO {} failed: {}", _TUNED_RT_PRIORITY, e)
-        try:
-            os.sched_setaffinity(0, {_TUNED_CPU})
-        except OSError as e:
-            logger.warning("ActuatorLoop100Hz: pin to CPU {} failed: {}", _TUNED_CPU, e)
+        # ACTUATOR_LOOP_PIN=0 keeps the RT tuning but leaves the thread unpinned.
+        if os.environ.get("ACTUATOR_LOOP_PIN", "1") != "0":
+            try:
+                os.sched_setaffinity(0, {_TUNED_CPU})
+            except OSError as e:
+                logger.warning("ActuatorLoop100Hz: pin to CPU {} failed: {}", _TUNED_CPU, e)
         if libc.prctl(_PR_SET_TIMERSLACK, 1, 0, 0, 0) != 0:
             logger.warning("ActuatorLoop100Hz: PR_SET_TIMERSLACK failed")
         fd = None
